@@ -56,11 +56,23 @@ Agreement requires:
    disagreement, not a wording difference.
 2. **`delivered` must match exactly.** There is no tolerance on the
    yes/no question.
-3. **`quality_score` must agree within ±10.** Scoring is genuinely
-   subjective; two honest judges may give 78 and 85 for the same work.
+3. **The payout tier must match exactly.** Every verdict carries a
+   tier derived from it — `full` (delivered, quality ≥ 80), `split`
+   (delivered, 50–79), `refund` (not delivered, or quality < 50),
+   `unverifiable` (`cannot_verify`). This is the settlement-binding
+   rule: scores within tolerance that straddle a payout threshold —
+   79 vs 89 across the 80 line, 49 vs 50 across the 50 line — are a
+   disagreement, because they would authorize different transfers.
+   Every pair of scores consensus can accept therefore maps to one
+   tier and one settlement outcome. The agreed tier is stored on the
+   escrow and `settle()` pays by that stored tier; it never
+   re-derives the payout from a score. The tier is always derived by
+   the contract — a tier supplied by the model is ignored.
+4. **`quality_score` must agree within ±10.** Scoring is genuinely
+   subjective; two honest judges may give 72 and 79 for the same work.
    A gap of 11 or more is treated as disagreement. (The boundary is
    tested: diff 10 agrees, diff 11 does not.)
-4. **Reasoning is never compared.** It is evidence for humans, not part
+5. **Reasoning is never compared.** It is evidence for humans, not part
    of the consensus value.
 
 ## Defensive parsing (`_parse_verdict`, `_coerce_score`)
@@ -116,7 +128,7 @@ fresh.
 | Validators agree on a verdict | Verdict + score stored, status `judged`; `settle` can now run |
 | Verdict is `cannot_verify` | Attempt counted; status stays `delivered` (attempts < 3) or becomes `unverifiable` (3rd attempt); nobody paid |
 | Leader fails, validators agree it is transient/external | Attempt counted; status stays `delivered` (or `unverifiable` on 3rd); nobody paid; the caller may retry |
-| Validators disagree (scores > 10 apart, `delivered` differs, LLM error) | **No consensus.** The judgment does not finalize; the escrow stays `delivered` with its attempt count unchanged, and the call can be retried. In the stubbed tests this surfaces as a failed `run_nondet_unsafe` call, which `request_judgment` records as an attempt — on a live network a true consensus failure means the transaction does not finalize, so no attempt is consumed. Confirm the exact behaviour in Studio testing (see "Open questions"). |
+| Validators disagree (scores > 10 apart, payout tiers differ, `delivered` differs, LLM error) | **No consensus.** The judgment does not finalize; the escrow stays `delivered` with its attempt count unchanged, and the call can be retried. In the stubbed tests this surfaces as a failed `run_nondet_unsafe` call, which `request_judgment` records as an attempt — on a live network a true consensus failure means the transaction does not finalize, so no attempt is consumed. Confirm the exact behaviour in Studio testing (see "Open questions"). |
 | 3 failed attempts | Status `unverifiable`; the client may `claim_refund` the full amount |
 
 In every failure path the money stays locked. The contract fails closed:

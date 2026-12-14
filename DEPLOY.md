@@ -96,7 +96,7 @@ python3 -m pytest tests/ -q
      the contract does), plus the worked example and its expected
      outcome.
    - **Evidence:** the transaction hashes from step 3.4 and a note
-     that the 68 unit tests pass (`python3 -m pytest tests/ -q`).
+     that the 92 unit tests pass (`python3 -m pytest tests/ -q`).
    - **Docs:** point reviewers at `README.md` (purpose, state design,
      worked example) and `CONSENSUS.md` (equivalence design).
 3. Keep the repository public and do not change the contract after

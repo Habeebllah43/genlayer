@@ -94,6 +94,11 @@ re-runs the leader's work and compares the failure under the error
 taxonomy below:
 
 - `delivered` must match exactly;
+- the **payout tier** (`full` ≥ 80 / `split` 50–79 / `refund` < 50 or
+  not delivered / `unverifiable`) must match exactly, so scores within
+  tolerance that straddle a payout threshold (79 vs 89, 49 vs 50)
+  disagree instead of authorizing an ambiguous transfer; the agreed
+  tier is stored on the escrow and `settle()` pays by it;
 - `quality_score` must agree within **±10**;
 - if either side says `cannot_verify`, both must agree on it;
 - reasoning text is never compared.
@@ -135,7 +140,7 @@ Two more outcomes from the same setup:
 | File | What it is |
 |---|---|
 | `contracts/delivery_escrow.py` | The contract (675 lines, commented) |
-| `tests/test_delivery_escrow.py` | 68 pytest tests (see below) |
+| `tests/test_delivery_escrow.py` | 92 pytest tests (see below) |
 | `tests/conftest.py` | Minimal fake `genlayer` module (stub) |
 | `CONSENSUS.md` | Equivalence design in depth |
 | `DEPLOY.md` | Studio → testnet → portal, step by step |
@@ -159,7 +164,7 @@ patching `_PayoutTarget.emit_transfer`.
 ```sh
 pip install -r requirements.txt
 python3 -m pytest tests/ -q
-# 68 passed
+# 92 passed
 ```
 
 Coverage: payout tiers (100 / 70–30 / 0 at scores 80/79/50/49, not

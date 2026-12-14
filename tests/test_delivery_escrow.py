@@ -68,6 +68,7 @@ class TestParseVerdict:
             "delivered": True,
             "quality_score": 82,
             "cannot_verify": False,
+            "payout_tier": "full",
             "reasoning": "ok",
         }
 
@@ -94,6 +95,7 @@ class TestParseVerdict:
             "delivered": False,
             "quality_score": 0,
             "cannot_verify": True,
+            "payout_tier": "unverifiable",
             "reasoning": "",
         }
 
@@ -115,6 +117,37 @@ class TestParseVerdict:
         with pytest.raises(ValueError) as excinfo:
             m._parse_verdict(raw)
         assert str(excinfo.value).startswith("[LLM_ERROR]")
+
+
+# ---------------------------------------------------------------------------
+# Payout tier derivation
+# ---------------------------------------------------------------------------
+class TestTierForVerdict:
+    @pytest.mark.parametrize(
+        "delivered,score,expected",
+        [
+            (True, 100, "full"),
+            (True, 80, "full"),      # boundary
+            (True, 79, "split"),     # boundary
+            (True, 50, "split"),     # boundary
+            (True, 49, "refund"),    # boundary
+            (True, 0, "refund"),
+            (False, 95, "refund"),   # not delivered refunds at any score
+            (False, 0, "refund"),
+        ],
+    )
+    def test_tiers(self, delivered, score, expected):
+        assert m._tier_for_verdict(delivered, score) == expected
+
+    def test_cannot_verify_tier(self):
+        assert m._tier_for_verdict(False, 0, True) == "unverifiable"
+
+    def test_parse_derives_tier_and_ignores_llm_tier(self):
+        # A model-supplied tier is never trusted; it is derived.
+        v = m._parse_verdict(
+            '{"delivered": true, "quality_score": 79, "payout_tier": "full"}'
+        )
+        assert v["payout_tier"] == "split"
 
 
 # ---------------------------------------------------------------------------
@@ -153,6 +186,35 @@ class TestVerdictsAgree:
         assert m._verdicts_agree(self._v(False, 0, True), self._v(False, 0, True))
         assert not m._verdicts_agree(self._v(False, 0, True), self._v(True, 80))
         assert not m._verdicts_agree(self._v(True, 80), self._v(False, 0, True))
+
+    @pytest.mark.parametrize(
+        "a,b",
+        [
+            (79, 89),   # reviewer's example: within +/-10, straddles 80
+            (79, 80),   # adjacent scores, different tiers
+            (49, 50),   # straddles the 50 threshold
+            (45, 55),   # within tolerance, refund vs split
+            (75, 85),   # within tolerance, split vs full
+        ],
+    )
+    def test_boundary_straddle_disagrees(self, a, b):
+        # Consensus binds the payout tier exactly: scores within
+        # tolerance that would authorize different transfers disagree.
+        assert not m._verdicts_agree(self._v(True, a), self._v(True, b))
+
+    @pytest.mark.parametrize(
+        "a,b",
+        [
+            (80, 90),   # same tier (full), at tolerance edge
+            (85, 95),
+            (50, 60),   # same tier (split), at tolerance edge
+            (70, 79),
+            (40, 49),   # same tier (refund)
+            (0, 10),
+        ],
+    )
+    def test_same_tier_within_tolerance_agrees(self, a, b):
+        assert m._verdicts_agree(self._v(True, a), self._v(True, b))
 
 
 # ---------------------------------------------------------------------------
@@ -295,6 +357,7 @@ class TestLifecycle:
         assert res == {
             "escrow_id": delivered,
             "status": "settled",
+            "payout_tier": "refund",
             "freelancer_atto": 0,
             "client_atto": 5 * ONE_GEN,
         }
@@ -410,3 +473,37 @@ class TestLifecycle:
         assert not hasattr(contract, "set_arbiter")
         assert not hasattr(contract, "arbiter")
         assert not hasattr(contract, "arbiter_set")
+
+    def test_judgment_stores_agreed_tier(self, contract, gl, delivered, monkeypatch):
+        stub_judge(gl, json.dumps({"delivered": True, "quality_score": 65, "reasoning": "mostly"}))
+        record_transfers(monkeypatch)
+        res = contract.request_judgment(delivered)
+        assert res["payout_tier"] == "split"
+        assert contract.get_escrow(delivered)["payout_tier"] == "split"
+
+    def test_settle_pays_by_stored_tier_not_score(self, contract, gl, delivered, monkeypatch):
+        # Consensus agreed "full" at score 85. Even if the stored score
+        # were later corrupted, settlement follows the stored tier.
+        stub_judge(gl, json.dumps({"delivered": True, "quality_score": 85, "reasoning": "all met"}))
+        calls = record_transfers(monkeypatch)
+        contract.request_judgment(delivered)
+        contract.escrows[delivered].quality_score = 10
+        res = contract.settle(delivered)
+        assert res["payout_tier"] == "full"
+        assert res["freelancer_atto"] == 5 * ONE_GEN
+        assert calls == [(PAYOUT, 5 * ONE_GEN)]
+
+    def test_boundary_straddle_fails_consensus(self, contract, gl, delivered):
+        # Leader 79 (split) vs validator 89 (full): within +/-10 but
+        # different tiers -> no consensus, attempt consumed, nobody paid.
+        answers = iter(
+            [
+                json.dumps({"delivered": True, "quality_score": 79, "reasoning": "a"}),
+                json.dumps({"delivered": True, "quality_score": 89, "reasoning": "b"}),
+            ]
+        )
+        gl.nondet.web.render = lambda url, mode="text": "content"
+        gl.nondet.exec_prompt = lambda prompt, response_format="json": next(answers)
+        res = contract.request_judgment(delivered)
+        assert res["status"] == "delivered"
+        assert res["attempts"] == 1

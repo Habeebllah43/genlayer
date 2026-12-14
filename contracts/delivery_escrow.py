@@ -34,6 +34,15 @@ money. Payout tiers, from the stored verdict:
     50 <= quality < 80       -> 70% freelancer / 30% refund to the client
     quality < 50 or not done -> 100% refund to the client
 
+The payout-driving tier is bound exactly: validator consensus requires
+the two verdicts to agree on the tier as well as on the score within
++/-10, so every accepted score maps to the same tier and therefore the
+same settlement. Scores 79 and 89 are within tolerance of each other but
+straddle the 80 threshold — they disagree on the tier (split vs full)
+and consensus fails instead of authorizing an ambiguous transfer. The
+agreed tier is stored on the escrow and settlement pays by that stored
+tier.
+
 Fail closed: if the delivery cannot be fetched, or the validators cannot
 verify it, nobody is paid. The escrow stays open for re-judgment (max 3
 attempts) and then refunds the client.
@@ -67,6 +76,10 @@ SCORE_TOLERANCE = 10               # validators must agree within +/-10
 PAY_TIER_FULL = 80                 # quality >= 80  -> 100% to freelancer
 PAY_TIER_PARTIAL = 50              # quality >= 50  -> 70/30 split
 PARTIAL_FREELANCER_PCT = 70        # freelancer's share of a partial payout
+TIER_FULL = "full"                 # delivered, quality >= 80
+TIER_SPLIT = "split"               # delivered, 50 <= quality < 80
+TIER_REFUND = "refund"             # not delivered, or quality < 50
+TIER_UNVERIFIABLE = "unverifiable" # cannot_verify verdict
 MAX_JUDGMENT_CONTENT_CHARS = 12000  # cap on fetched content sent to the LLM
 
 
@@ -96,6 +109,19 @@ def _coerce_score(value):
     if score < 0 or score > 100:
         raise ValueError(ERROR_LLM + " quality_score out of range 0-100: %r" % (value,))
     return score
+
+
+def _tier_for_verdict(delivered, quality_score, cannot_verify=False):
+    """Payout tier for a verdict. This is the settlement-driving value:
+    consensus binds it exactly (see _verdicts_agree), it is stored on the
+    escrow, and settle() pays by the stored tier."""
+    if cannot_verify:
+        return TIER_UNVERIFIABLE
+    if not delivered or quality_score < PAY_TIER_PARTIAL:
+        return TIER_REFUND
+    if quality_score >= PAY_TIER_FULL:
+        return TIER_FULL
+    return TIER_SPLIT
 
 
 def _parse_verdict(raw):
@@ -133,6 +159,7 @@ def _parse_verdict(raw):
             "delivered": False,
             "quality_score": 0,
             "cannot_verify": True,
+            "payout_tier": TIER_UNVERIFIABLE,
             "reasoning": reasoning if isinstance(reasoning, str) else str(reasoning),
         }
 
@@ -165,6 +192,9 @@ def _parse_verdict(raw):
         "delivered": delivered,
         "quality_score": score,
         "cannot_verify": False,
+        # Derived by the contract, never trusted from the model: any
+        # tier the LLM sends is ignored.
+        "payout_tier": _tier_for_verdict(delivered, score),
         "reasoning": reasoning,
     }
 
@@ -174,7 +204,13 @@ def _verdicts_agree(a, b):
 
     - If either side says cannot_verify, both must agree on it.
     - Otherwise `delivered` must match exactly.
-    - `quality_score` must agree within +/- SCORE_TOLERANCE.
+    - The payout tier must match exactly. This is the settlement-binding
+      rule: scores within tolerance that straddle a payout threshold
+      (79 vs 89 across the 80 line, 49 vs 50 across the 50 line) are a
+      disagreement, because they would authorize different transfers.
+      Every pair of accepted scores therefore maps to the same tier and
+      the same settlement outcome.
+    - `quality_score` must also agree within +/- SCORE_TOLERANCE.
     Reasoning text is never compared: two validators may word the same
     conclusion differently, and that is not a disagreement.
     """
@@ -182,21 +218,36 @@ def _verdicts_agree(a, b):
         return bool(a.get("cannot_verify")) == bool(b.get("cannot_verify"))
     if a.get("delivered") != b.get("delivered"):
         return False
+    # Tier is re-derived from delivered/score, never read from the dict,
+    # so a verdict can never smuggle in a mismatched tier.
+    tier_a = _tier_for_verdict(a.get("delivered"), int(a.get("quality_score", 0)))
+    tier_b = _tier_for_verdict(b.get("delivered"), int(b.get("quality_score", 0)))
+    if tier_a != tier_b:
+        return False
     return abs(int(a.get("quality_score", 0)) - int(b.get("quality_score", 0))) <= SCORE_TOLERANCE
 
 
-def _payout_split(atto_amount, quality_score, delivered):
-    """Deterministic payout tiers. Returns (freelancer_atto, client_atto).
-
-    Integer atto math only — no floats, no dust lost: the freelancer's share
-    is computed first and the client gets the remainder.
-    """
-    if not delivered or quality_score < PAY_TIER_PARTIAL:
-        return (0, atto_amount)
-    if quality_score >= PAY_TIER_FULL:
+def _payout_split_for_tier(atto_amount, tier):
+    """Deterministic payout for an agreed tier. Returns
+    (freelancer_atto, client_atto). Integer atto math only — no floats,
+    no dust lost: the freelancer's share is computed first and the
+    client gets the remainder. An unknown/unverifiable tier fails
+    closed to a full client refund; settle() only runs on judged
+    escrows, whose stored tier is full/split/refund."""
+    if tier == TIER_FULL:
         return (atto_amount, 0)
-    freelancer = (atto_amount * PARTIAL_FREELANCER_PCT) // 100
-    return (freelancer, atto_amount - freelancer)
+    if tier == TIER_SPLIT:
+        freelancer = (atto_amount * PARTIAL_FREELANCER_PCT) // 100
+        return (freelancer, atto_amount - freelancer)
+    return (0, atto_amount)
+
+
+def _payout_split(atto_amount, quality_score, delivered):
+    """Payout for a raw verdict, via its tier. Kept for tests/callers
+    that have a score rather than a stored tier."""
+    return _payout_split_for_tier(
+        atto_amount, _tier_for_verdict(delivered, quality_score)
+    )
 
 
 def _handle_leader_error(err):
@@ -319,6 +370,7 @@ class Escrow:
     status: str
     verdict: str
     quality_score: u256
+    payout_tier: str
     attempts: u256
     created_at: str
 
@@ -489,6 +541,7 @@ class DeliveryEscrow(gl.Contract):
             status="funded",
             verdict="",
             quality_score=0,
+            payout_tier="",
             attempts=0,
             created_at=str(self._now()),
         )
@@ -545,6 +598,7 @@ class DeliveryEscrow(gl.Contract):
         verdict = _parse_verdict(verdict_json)
         escrow.verdict = json.dumps(verdict, sort_keys=True)
         escrow.quality_score = verdict["quality_score"]
+        escrow.payout_tier = verdict["payout_tier"]
         if verdict["cannot_verify"]:
             escrow.attempts = escrow.attempts + 1
             if escrow.attempts >= MAX_JUDGMENT_ATTEMPTS:
@@ -565,6 +619,7 @@ class DeliveryEscrow(gl.Contract):
             "status": "judged",
             "delivered": verdict["delivered"],
             "quality_score": verdict["quality_score"],
+            "payout_tier": verdict["payout_tier"],
         }
 
     @gl.public.write
@@ -576,9 +631,15 @@ class DeliveryEscrow(gl.Contract):
         """
         escrow = self._get_escrow(escrow_id)
         _require_status(escrow, "judged")
-        verdict = _parse_verdict(escrow.verdict)
-        freelancer_amount, client_amount = _payout_split(
-            escrow.atto_amount, verdict["quality_score"], verdict["delivered"]
+        # Pay by the tier consensus agreed and stored at judgment time —
+        # never re-derive from a score. The fallback only covers escrows
+        # judged before this field existed; it derives the tier from the
+        # same stored verdict, so it cannot change the outcome.
+        tier = escrow.payout_tier
+        if not tier:
+            tier = _parse_verdict(escrow.verdict)["payout_tier"]
+        freelancer_amount, client_amount = _payout_split_for_tier(
+            escrow.atto_amount, tier
         )
         if freelancer_amount > 0:
             self._pay(escrow.payout_wallet, freelancer_amount)
@@ -592,6 +653,7 @@ class DeliveryEscrow(gl.Contract):
         return {
             "escrow_id": escrow_id,
             "status": "settled",
+            "payout_tier": tier,
             "freelancer_atto": freelancer_amount,
             "client_atto": client_amount,
         }
@@ -686,6 +748,7 @@ def _escrow_to_dict(escrow: Escrow) -> dict:
         "status": escrow.status,
         "verdict": escrow.verdict,
         "quality_score": escrow.quality_score,
+        "payout_tier": escrow.payout_tier,
         "attempts": escrow.attempts,
         "created_at": escrow.created_at,
     }
